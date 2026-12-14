@@ -3,6 +3,7 @@ import re
 import time
 import math
 import shutil
+import hashlib
 import asyncio
 import tempfile
 import threading
@@ -26,11 +27,20 @@ VOICES = [
 _DEMO_CACHE = {}
 _PREVIEW_CACHE = {}
 _PREVIEW_CACHE_LIMIT = 30
-_CONCURRENCY = 6
-_PIECE_TIMEOUT = 15.0
 
 _LOOP = None
 _LOOP_LOCK = threading.Lock()
+
+# Анти-троттлинг: глобальное состояние на весь процесс.
+_CONC_LEVEL = 4
+_COOLDOWN_UNTIL = 0.0
+_OK_STREAK = 0
+_FAIL_STREAK = 0
+
+_CHUNK_CACHE_DIR = os.path.join(
+    os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
+    "AUDIO_STUDIO", "chunk_cache")
+_CACHE_WRITES = 0
 
 def _get_loop():
     global _LOOP
@@ -59,7 +69,7 @@ def _format_rate(speed: float, rate_add: int) -> str:
     pct = max(-45, min(60, pct))
     return f"{pct:+d}%"
 
-def _split_smart_chunks(text: str, max_len: int = 550) -> list[str]:
+def _split_smart_chunks(text: str, max_len: int = 380) -> list[str]:
     clean = clean_and_prepare_text(text)
     if not clean:
         return []
@@ -100,42 +110,95 @@ def _emotion_prosody(chunk: str, base_speed: float, vcfg: dict) -> tuple[str, st
         base_p += 2
     return _format_rate(base_speed, r_add), f"{base_p:+d}Hz"
 
-async def _synth_piece_with_retry(text: str, voice_name: str, rate: str, pitch: str, out_mp3: str):
-    last_err = None
-    for attempt in range(3):
-        try:
-            comm = edge_tts.Communicate(text, voice=voice_name, rate=rate, pitch=pitch)
-            await asyncio.wait_for(comm.save(out_mp3), timeout=_PIECE_TIMEOUT)
-            if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 128:
-                return
-        except Exception as exc:
-            last_err = exc
-            await asyncio.sleep(0.2 * (attempt + 1))
-    if last_err:
-        raise last_err
-    raise RuntimeError("empty synth result")
+def _chunk_key(text: str, voice: str, rate: str, pitch: str) -> str:
+    return hashlib.sha1(f"{text}|{voice}|{rate}|{pitch}".encode("utf-8")).hexdigest()
 
-async def _synth_chunk_resilient(ch: str, voice: str, rate: str, pitch: str, out: str) -> bool:
-    """Кусок не сдаётся: при сбое режется пополам и синтезируется частями."""
+def _cache_path(key: str) -> str:
+    return os.path.join(_CHUNK_CACHE_DIR, key + ".mp3")
+
+def _cache_get(key: str, out: str) -> bool:
+    p = _cache_path(key)
     try:
-        await _synth_piece_with_retry(ch, voice, rate, pitch, out)
-        return True
+        if os.path.exists(p) and os.path.getsize(p) > 128:
+            shutil.copyfile(p, out)
+            return True
     except Exception:
         pass
+    return False
+
+def _cache_put(key: str, src: str):
+    global _CACHE_WRITES
+    try:
+        os.makedirs(_CHUNK_CACHE_DIR, exist_ok=True)
+        shutil.copyfile(src, _cache_path(key))
+        _CACHE_WRITES += 1
+        if _CACHE_WRITES % 300 == 0:
+            files = []
+            for name in os.listdir(_CHUNK_CACHE_DIR):
+                fp = os.path.join(_CHUNK_CACHE_DIR, name)
+                try:
+                    files.append((os.path.getmtime(fp), fp))
+                except OSError:
+                    pass
+            if len(files) > 6000:
+                files.sort()
+                for _, fp in files[:len(files) - 4000]:
+                    try: os.remove(fp)
+                    except OSError: pass
+    except Exception:
+        pass
+
+def _is_throttle(exc: Exception) -> bool:
+    s = str(exc).lower()
+    return ("403" in s or "401" in s or "429" in s or "too many" in s
+            or "forbidden" in s or "blocked" in s or "unauthorized" in s)
+
+async def _synth_one(text: str, voice: str, rate: str, pitch: str, out: str) -> bool:
+    global _CONC_LEVEL, _COOLDOWN_UNTIL, _OK_STREAK, _FAIL_STREAK
+    key = _chunk_key(text, voice, rate, pitch)
+    if _cache_get(key, out):
+        return True
+    for attempt in range(5):
+        now = time.time()
+        if now < _COOLDOWN_UNTIL:
+            await asyncio.sleep(min(2.0, _COOLDOWN_UNTIL - now))
+        try:
+            comm = edge_tts.Communicate(text, voice=voice, rate=rate, pitch=pitch)
+            await asyncio.wait_for(comm.save(out), timeout=30.0)
+            if os.path.exists(out) and os.path.getsize(out) > 128:
+                _cache_put(key, out)
+                _FAIL_STREAK = 0
+                _OK_STREAK += 1
+                if _OK_STREAK > 24 and _CONC_LEVEL < 4:
+                    _CONC_LEVEL += 1
+                    _OK_STREAK = 0
+                return True
+        except Exception as exc:
+            if _is_throttle(exc):
+                _FAIL_STREAK += 1
+                _CONC_LEVEL = 1
+                _COOLDOWN_UNTIL = max(_COOLDOWN_UNTIL,
+                                      time.time() + min(45.0, 4.0 * (2 ** min(_FAIL_STREAK, 4))))
+            await asyncio.sleep(min(6.0, 0.8 * (attempt + 1)) + 0.3 * (attempt % 3))
+    return False
+
+async def _synth_chunk_resilient(ch: str, voice: str, rate: str, pitch: str, out: str) -> bool:
+    if await _synth_one(ch, voice, rate, pitch, out):
+        return True
     if len(ch) <= 120:
         return False
     mid = len(ch) // 2
     cut = ch.rfind(" ", 0, mid)
     if cut < 60:
         cut = mid
-    parts = (ch[:cut], ch[cut:])
     tmps = []
     try:
-        for part in parts:
+        for part in (ch[:cut], ch[cut:]):
             fd, p = tempfile.mkstemp(suffix=".mp3")
             os.close(fd)
             tmps.append(p)
-            await _synth_piece_with_retry(part, voice, rate, pitch, p)
+            if not await _synth_one(part, voice, rate, pitch, p):
+                return False
         with open(out, "wb") as dst:
             for p in tmps:
                 with open(p, "rb") as src:
@@ -195,11 +258,12 @@ def synth_to_file(
         tmp_files.append(tmp_mp3)
 
     start_t = time.time()
+    conc = max(1, _CONC_LEVEL)
     if progress_cb is not None:
-        progress_cb(0.02, total * 1.4 / _CONCURRENCY, f"Фрагмент 1 из {total}")
+        progress_cb(0.02, total * 1.4 / conc, f"Фрагмент 1 из {total}")
 
     async def _run_all():
-        sem = asyncio.Semaphore(_CONCURRENCY)
+        sem = asyncio.Semaphore(conc)
         done = 0
         failed = []
         lock = asyncio.Lock()
@@ -212,6 +276,7 @@ def synth_to_file(
             async with limiter:
                 if stop_flag is not None and stop_flag.is_set():
                     return
+                await asyncio.sleep(0.12 + 0.1 * (idx % 3))
                 ok = await _synth_chunk_resilient(ch, vcfg["voice"], rate_str, pitch_str, tmp_files[idx])
             async with lock:
                 if ok:
@@ -220,21 +285,22 @@ def synth_to_file(
                     failed.append(idx)
                 if progress_cb is not None:
                     elapsed = max(0.2, time.time() - start_t)
-                    eta = (elapsed / max(1, done)) * (total - done) / _CONCURRENCY
-                    progress_cb(done / total, eta, f"Фрагмент {done} из {total}")
+                    eta = (elapsed / max(1, done)) * (total - done) / conc
+                    label = f"Фрагмент {done} из {total}"
+                    if time.time() < _COOLDOWN_UNTIL:
+                        label = "Пауза анти-троттлинг • " + label
+                    progress_cb(done / total, eta, label)
 
         await asyncio.gather(*(worker(i, c, sem) for i, c in enumerate(chunks)))
 
-        # Дожим упавших кусков по одному — без шторма запросов.
         if failed and (stop_flag is None or not stop_flag.is_set()):
             if progress_cb is not None:
-                progress_cb(done / total, 5, "Дожимаю проблемные фрагменты…")
+                progress_cb(done / total, 10, "Дожимаю проблемные фрагменты…")
             sem1 = asyncio.Semaphore(1)
             await asyncio.gather(*(worker(i, chunks[i], sem1) for i in list(failed)))
 
     try:
-        # Жёсткий дедлайн на всю главу: зависнуть навсегда невозможно.
-        deadline = 90 + 30 * math.ceil(total / _CONCURRENCY)
+        deadline = 150 + 60 * math.ceil(total / conc)
         _run_sync(_run_all(), timeout=deadline)
         if stop_flag is not None and stop_flag.is_set():
             return False
@@ -257,7 +323,7 @@ def synth_to_file(
             try: os.remove(tf)
             except OSError: pass
 
-def _cache_put(cache: dict, key, path: str, limit=None):
+def _cache_put_mem(cache: dict, key, path: str, limit=None):
     cache[key] = path
     if limit is not None:
         while len(cache) > limit:
@@ -271,7 +337,7 @@ def _cache_put(cache: dict, key, path: str, limit=None):
 
 def warm_voice_demos():
     async def _warm():
-        sem = asyncio.Semaphore(4)
+        sem = asyncio.Semaphore(2)
 
         async def one(v, sp):
             key = (v["id"], round(sp, 2))
@@ -281,20 +347,16 @@ def warm_voice_demos():
             os.close(fd)
             rate = _format_rate(sp, v["rate_add"])
             async with sem:
-                try:
-                    await _synth_piece_with_retry("Привет! Я твой голос.", v["voice"], rate, v["pitch"], path)
-                    if os.path.exists(path) and os.path.getsize(path) > 128:
-                        _DEMO_CACHE[key] = path
-                        return
-                except Exception:
-                    pass
+                if await _synth_one("Привет! Я твой голос.", v["voice"], rate, v["pitch"], path):
+                    _DEMO_CACHE[key] = path
+                    return
             try: os.remove(path)
             except OSError: pass
 
         await asyncio.gather(*(one(v, sp) for v in VOICES for sp in (0.85, 1.0, 1.15)))
 
     try:
-        _run_sync(_warm(), timeout=90)
+        _run_sync(_warm(), timeout=120)
     except Exception:
         pass
     try:
@@ -353,20 +415,18 @@ class AudioPlayer:
         os.close(fd)
         rate_str, pitch_str = _emotion_prosody(text, speed, vcfg)
         try:
-            _run_sync(_synth_chunk_resilient(text, vcfg["voice"], rate_str, pitch_str, tmp_mp3), timeout=60)
+            ok = _run_sync(_synth_chunk_resilient(text, vcfg["voice"], rate_str, pitch_str, tmp_mp3), timeout=90)
         except Exception:
-            try: os.remove(tmp_mp3)
-            except OSError: pass
-            return
-        if not (os.path.exists(tmp_mp3) and os.path.getsize(tmp_mp3) > 128):
+            ok = False
+        if not ok or not (os.path.exists(tmp_mp3) and os.path.getsize(tmp_mp3) > 128):
             try: os.remove(tmp_mp3)
             except OSError: pass
             return
 
         if text.strip() == "Привет! Я твой голос.":
-            _cache_put(_DEMO_CACHE, (voice_id, round(speed, 2)), tmp_mp3)
+            _cache_put_mem(_DEMO_CACHE, (voice_id, round(speed, 2)), tmp_mp3)
         else:
-            _cache_put(_PREVIEW_CACHE, key, tmp_mp3, _PREVIEW_CACHE_LIMIT)
+            _cache_put_mem(_PREVIEW_CACHE, key, tmp_mp3, _PREVIEW_CACHE_LIMIT)
         self._ensure_init()
         pygame.mixer.music.load(tmp_mp3)
         pygame.mixer.music.play()
