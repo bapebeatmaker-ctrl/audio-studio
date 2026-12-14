@@ -11,7 +11,7 @@ except Exception:
     windnd = None
 
 from doc_reader import MAX_CHARS, load_document_text, split_into_chapters
-from tts_engine import VOICES, AudioPlayer, synth_to_file
+from tts_engine import VOICES, AudioPlayer, synth_to_file, warm_voice_demos
 
 BG_MAIN = "#121318"
 BG_PANEL = "#1A1C24"
@@ -19,7 +19,7 @@ BG_EDITOR = "#161820"
 BG_ITEM = "#222530"
 BG_ACCENT = "#3B82F6"
 BG_PINK = "#EC4899"
-BG_GREEN = "#10B981"
+BG_GREEN = "#059669"
 BG_RED = "#EF4444"
 FG_TEXT = "#F3F4F6"
 FG_DIM = "#9CA3AF"
@@ -50,6 +50,7 @@ class AudioStudioApp(tk.Tk):
         self._build_ui()
         self._load_autosave()
         self._bind_shortcuts()
+        threading.Thread(target=warm_voice_demos, daemon=True).start()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build_ui(self):
@@ -125,8 +126,9 @@ class AudioStudioApp(tk.Tk):
                   font=("Segoe UI", 10, "bold"), padx=14, pady=10, cursor="hand2",
                   command=self._preview_selection).grid(row=0, column=0, padx=(0, 8))
 
-        self.btn_main_save = tk.Button(bot_left, text="⬇ ОЗВУЧИТЬ И СКАЧАТЬ", bg=BG_GREEN, fg="#062016",
-                                       relief="flat", font=("Segoe UI", 11, "bold"), pady=10,
+        self.btn_main_save = tk.Button(bot_left, text="⬇ ОЗВУЧИТЬ И СКАЧАТЬ", bg=BG_GREEN, fg="#FFFFFF",
+                                       disabledforeground="#D1FAE5", relief="flat",
+                                       font=("Segoe UI", 11, "bold"), pady=10,
                                        cursor="hand2", command=self._export_full_audio)
         self.btn_main_save.grid(row=0, column=1, sticky="ew")
 
@@ -193,19 +195,67 @@ class AudioStudioApp(tk.Tk):
         self.ch_canvas.bind("<Configure>", lambda e: self.ch_canvas.itemconfigure(self.ch_win, width=e.width))
 
         self.btn_all_ch = tk.Button(right, text="⬇ СКАЧАТЬ ВСЁ ОТДЕЛЬНО", bg="#2563EB", fg="#FFFFFF",
-                                    relief="flat", font=("Segoe UI", 10, "bold"), pady=10,
+                                    disabledforeground="#DBEAFE", relief="flat",
+                                    font=("Segoe UI", 10, "bold"), pady=10,
                                     cursor="hand2", command=self._export_all_chapters)
         self.btn_all_ch.grid(row=3, column=0, sticky="ew", padx=12, pady=(4, 12))
     def _bind_shortcuts(self):
-        self.editor.bind("<Control-a>", lambda e: (self.editor.tag_add("sel", "1.0", "end"), "break")[1])
-        self.editor.bind("<Control-A>", lambda e: (self.editor.tag_add("sel", "1.0", "end"), "break")[1])
+        def _on_ctrl_key(event):
+            if not (event.state & 0x4):
+                return None
+            kc = getattr(event, "keycode", 0)
+            ks = str(getattr(event, "keysym", "")).lower()
+            if kc == 65 or ks in ("a", "ф"):
+                self.editor.tag_add("sel", "1.0", "end-1c")
+                self.editor.mark_set("insert", "end-1c")
+                return "break"
+            if kc == 67 or ks in ("c", "с"):
+                self.editor.event_generate("<<Copy>>")
+                return "break"
+            if kc == 86 or ks in ("v", "м"):
+                self._paste_text()
+                return "break"
+            if kc == 88 or ks in ("x", "ч"):
+                self.editor.event_generate("<<Cut>>")
+                return "break"
+            if kc == 90 or ks in ("z", "я"):
+                try:
+                    self.editor.edit_undo()
+                except tk.TclError:
+                    pass
+                return "break"
+            if kc == 89 or ks in ("y", "н"):
+                try:
+                    self.editor.edit_redo()
+                except tk.TclError:
+                    pass
+                return "break"
+            if ks == "home":
+                self.editor.mark_set("insert", "1.0")
+                self.editor.see("1.0")
+                return "break"
+            if ks == "end":
+                self.editor.mark_set("insert", "end-1c")
+                self.editor.see("end-1c")
+                return "break"
+            return None
+
+        self.editor.bind("<KeyPress>", _on_ctrl_key, add="+")
+        self.editor.bind("<Shift-Delete>", lambda e: (self.editor.event_generate("<<Cut>>"), "break")[1])
+        self.editor.bind("<Control-Insert>", lambda e: (self.editor.event_generate("<<Copy>>"), "break")[1])
+        self.editor.bind("<Shift-Insert>", lambda e: (self._paste_text(), "break")[1])
 
         menu = tk.Menu(self, tearoff=0, bg=BG_ITEM, fg=FG_TEXT)
         menu.add_command(label="Вырезать (Ctrl+X)", command=lambda: self.editor.event_generate("<<Cut>>"))
         menu.add_command(label="Копировать (Ctrl+C)", command=lambda: self.editor.event_generate("<<Copy>>"))
         menu.add_command(label="Вставить (Ctrl+V)", command=self._paste_text)
+        menu.add_command(label="Выделить всё (Ctrl+A)", command=lambda: self.editor.tag_add("sel", "1.0", "end-1c"))
         menu.add_separator()
-        menu.add_command(label="В начало документа (Ctrl+Home)", command=lambda: self.editor.see("1.0"))
+        menu.add_command(label="Отменить (Ctrl+Z)", command=lambda: self.editor.event_generate("<<Undo>>"))
+        menu.add_command(label="Повторить (Ctrl+Y)", command=lambda: self.editor.event_generate("<<Redo>>"))
+        menu.add_separator()
+        menu.add_command(label="В начало строки (Home)", command=lambda: (self.editor.mark_set("insert", "insert linestart"), self.editor.see("insert")))
+        menu.add_command(label="В конец строки (End)", command=lambda: (self.editor.mark_set("insert", "insert lineend"), self.editor.see("insert")))
         menu.add_command(label="Удалить всё", command=self._clear_text)
         self.editor.bind("<Button-3>", lambda e: menu.tk_popup(e.x_root, e.y_root))
 
@@ -221,9 +271,10 @@ class AudioStudioApp(tk.Tk):
 
     def _play_voice_demo(self, vid: str):
         self._select_voice(vid)
+        self.lbl_status.configure(text=f"Голос {vid.upper()}: воспроизведение приветствия...")
         threading.Thread(
-            target=self.player.play_preview,
-            args=("Привет! Я твой голос.", vid, self.speed_var.get()),
+            target=self.player.play_demo_cached,
+            args=(vid, self.speed_var.get()),
             daemon=True,
         ).start()
 
@@ -231,13 +282,22 @@ class AudioStudioApp(tk.Tk):
         try:
             txt = self.editor.get("sel.first", "sel.last").strip()
         except tk.TclError:
-            txt = self.editor.get("1.0", "1.0 + 450 chars").strip()
+            txt = self.editor.get("1.0", "1.0 + 350 chars").strip()
         if not txt:
             messagebox.showinfo("АУДИО СТУДИЯ", "Введите или выделите текст для прослушивания.")
             return
+        self.lbl_status.configure(text="Готовлю предпрослушку фрагмента (1–2 сек)...")
+        self.progress["value"] = 25
+
+        def _ready():
+            self.after(0, lambda: (
+                self.progress.configure(value=100),
+                self.lbl_status.configure(text="Воспроизводится выбранный фрагмент..."),
+            ))
+
         threading.Thread(
             target=self.player.play_preview,
-            args=(txt[:800], self.selected_voice.get(), self.speed_var.get()),
+            args=(txt[:450], self.selected_voice.get(), self.speed_var.get(), _ready),
             daemon=True,
         ).start()
 
@@ -281,7 +341,6 @@ class AudioStudioApp(tk.Tk):
                             font=("Segoe UI", 9, "bold"), width=3, cursor="hand2",
                             command=lambda i=idx: self._export_single_chapter(i))
             btn.grid(row=0, column=1, padx=4, pady=3)
-
     def _jump_to_pos(self, char_offset: int):
         idx = f"1.0 + {char_offset} chars"
         self.editor.see(idx)
@@ -313,6 +372,10 @@ class AudioStudioApp(tk.Tk):
     def _paste_text(self):
         try:
             clip = self.clipboard_get()
+            try:
+                self.editor.delete("sel.first", "sel.last")
+            except tk.TclError:
+                pass
             self.editor.insert("insert", clip)
         except tk.TclError:
             pass
@@ -330,6 +393,7 @@ class AudioStudioApp(tk.Tk):
                     self.editor.insert("1.0", saved)
             except Exception:
                 pass
+
     def _set_busy(self, busy: bool):
         self.is_busy = busy
         state = "disabled" if busy else "normal"
@@ -343,10 +407,10 @@ class AudioStudioApp(tk.Tk):
 
     def _update_prog(self, pct: float, eta: float, label: str):
         def _ui():
-            self.progress["value"] = min(100, max(0, pct * 100))
+            self.progress["value"] = min(100, max(1, pct * 100))
             m, s = divmod(int(eta), 60)
             eta_txt = f"~{m} мин {s} сек" if m > 0 else f"~{s} сек"
-            self.lbl_status.configure(text=f"{label} • {int(pct * 100)}% (осталось {eta_txt})")
+            self.lbl_status.configure(text=f"{label} • {int(pct * 100)}% • осталось {eta_txt}")
         self.after(0, _ui)
 
     def _export_full_audio(self):
@@ -365,12 +429,14 @@ class AudioStudioApp(tk.Tk):
             return
         self.stop_event.clear()
         self._set_busy(True)
+        self.progress["value"] = 2
+        self.lbl_status.configure(text="Запуск озвучки • 2% • подключение к синтезатору...")
 
         def _worker():
             ok = synth_to_file(
                 txt, self.selected_voice.get(), self.speed_var.get(), out_path,
                 stop_flag=self.stop_event,
-                progress_cb=lambda p, eta: self._update_prog(p, eta, "Озвучивается весь текст"),
+                progress_cb=lambda p, eta, step_txt="Озвучка": self._update_prog(p, eta, step_txt),
             )
             def _done():
                 self._set_busy(False)
@@ -400,15 +466,18 @@ class AudioStudioApp(tk.Tk):
             return
         self.stop_event.clear()
         self._set_busy(True)
+        self.progress["value"] = 2
+        self.lbl_status.configure(text=f"Глава «{ch['title']}» • 2%...")
 
         def _worker():
             ok = synth_to_file(
                 ch["text"], self.selected_voice.get(), self.speed_var.get(), out_path,
                 stop_flag=self.stop_event,
-                progress_cb=lambda p, eta: self._update_prog(p, eta, f"Глава: {ch['title']}"),
+                progress_cb=lambda p, eta, step_txt="": self._update_prog(p, eta, f"Глава: {ch['title']}"),
             )
             def _done():
                 self._set_busy(False)
+                self.progress["value"] = 100 if ok else 0
                 if ok:
                     self.lbl_status.configure(text=f"Сохранено: {os.path.basename(out_path)}")
             self.after(0, _done)
@@ -425,6 +494,8 @@ class AudioStudioApp(tk.Tk):
         ext = self.fmt_var.get()
         self.stop_event.clear()
         self._set_busy(True)
+        self.progress["value"] = 2
+        self.lbl_status.configure(text="Запуск пакетной озвучки глав • 2%...")
 
         def _worker():
             total = len(self.chapters)
@@ -437,12 +508,13 @@ class AudioStudioApp(tk.Tk):
                 ok = synth_to_file(
                     ch["text"], self.selected_voice.get(), self.speed_var.get(), out_path,
                     stop_flag=self.stop_event,
-                    progress_cb=lambda p, eta, i=idx, t=ch["title"]: self._update_prog((i + p) / total, eta, f"Глава {i + 1}/{total}: {t}"),
+                    progress_cb=lambda p, eta, step_txt="", i=idx, t=ch["title"]: self._update_prog((i + p) / total, eta, f"Глава {i + 1}/{total}: {t}"),
                 )
                 if ok:
                     saved_cnt += 1
             def _done():
                 self._set_busy(False)
+                self.progress["value"] = 100 if saved_cnt > 0 else 0
                 self.lbl_status.configure(text=f"Готово! Сохранено глав: {saved_cnt} из {total}")
                 messagebox.showinfo("Пакетная озвучка", f"Сохранено глав: {saved_cnt} из {total}\nПапка: {folder}")
             self.after(0, _done)
