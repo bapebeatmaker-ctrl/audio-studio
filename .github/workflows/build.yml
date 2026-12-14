@@ -22,14 +22,14 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install edge-tts pygame pypdf python-docx striprtf windnd eyo num2words pyinstaller
+          pip install edge-tts pygame imageio-ffmpeg pypdf python-docx striprtf windnd eyo num2words pyinstaller
 
       - name: Check Python syntax
         run: python -m compileall -q .
 
       - name: Build Windows EXE
         run: |
-          pyinstaller --clean --noconfirm --onefile --windowed --collect-all edge_tts --collect-all pygame --collect-all windnd --collect-all eyo --collect-all num2words --name "AUDIO_STUDIO" audio_app.py
+          pyinstaller --clean --noconfirm --onefile --windowed --collect-all edge_tts --collect-all pygame --collect-all imageio_ffmpeg --collect-all windnd --collect-all eyo --collect-all num2words --name "AUDIO_STUDIO" audio_app.py
 
       - name: Upload EXE
         uses: actions/upload-artifact@v4
