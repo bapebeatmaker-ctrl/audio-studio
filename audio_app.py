@@ -1,6 +1,7 @@
 import os
 import re
 import sys
+import time
 import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
@@ -481,6 +482,7 @@ class AudioStudioApp(tk.Tk):
                 progress_cb=lambda p, eta, step_txt="Озвучка": self._update_prog(p, eta, step_txt),
             )
             if not ok and not self.stop_event.is_set():
+                time.sleep(5)
                 ok = synth_to_file(
                     txt, self.selected_voice.get(), self.speed_var.get(), out_path,
                     stop_flag=self.stop_event,
@@ -524,6 +526,7 @@ class AudioStudioApp(tk.Tk):
                 progress_cb=lambda p, eta, step_txt="": self._update_prog(p, eta, f"Глава: {ch['title']}"),
             )
             if not ok and not self.stop_event.is_set():
+                time.sleep(5)
                 ok = synth_to_file(
                     ch["text"], self.selected_voice.get(), self.speed_var.get(), out_path,
                     stop_flag=self.stop_event,
@@ -556,18 +559,29 @@ class AudioStudioApp(tk.Tk):
         def _worker():
             total = len(self.chapters)
             saved_cnt = 0
+            skipped = 0
             failed = []
             for idx, ch in enumerate(self.chapters):
                 if self.stop_event.is_set():
                     break
                 safe_title = re.sub(r'[/*?:"<>|]', "_", ch["title"])[:40]
                 out_path = os.path.join(folder, f"{idx + 1:02d}_{safe_title}.{ext}")
+                # Докачка: готовый файл не трогаем и не лезем в сеть заново.
+                try:
+                    if os.path.exists(out_path) and os.path.getsize(out_path) > 1000:
+                        saved_cnt += 1
+                        skipped += 1
+                        self._update_prog((idx + 1) / total, 0, f"Глава {idx + 1}/{total}: уже готова")
+                        continue
+                except OSError:
+                    pass
                 ok = synth_to_file(
                     ch["text"], self.selected_voice.get(), self.speed_var.get(), out_path,
                     stop_flag=self.stop_event,
                     progress_cb=lambda p, eta, step_txt="", i=idx, t=ch["title"]: self._update_prog((i + p) / total, eta, f"Глава {i + 1}/{total}: {t}"),
                 )
                 if not ok and not self.stop_event.is_set():
+                    time.sleep(6)
                     ok = synth_to_file(
                         ch["text"], self.selected_voice.get(), self.speed_var.get(), out_path,
                         stop_flag=self.stop_event,
@@ -581,8 +595,11 @@ class AudioStudioApp(tk.Tk):
                 self._set_busy(False)
                 self.progress["value"] = 100 if saved_cnt > 0 else 0
                 msg = f"Сохранено глав: {saved_cnt} из {total}\nПапка: {folder}"
+                if skipped:
+                    msg += f"\nУже были готовы (пропущены): {skipped}"
                 if failed:
                     msg += "\nНе удались: " + ", ".join(map(str, failed))
+                    msg += "\nНажми «СКАЧАТЬ ВСЁ ОТДЕЛЬНО» ещё раз — докачаются только недостающие."
                 self.lbl_status.configure(text=f"Готово! Сохранено глав: {saved_cnt} из {total}")
                 messagebox.showinfo("Пакетная озвучка", msg)
             self.after(0, _done)
