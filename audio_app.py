@@ -46,6 +46,8 @@ class AudioStudioApp(tk.Tk):
         self.stop_event = threading.Event()
         self.is_busy = False
         self.player = AudioPlayer()
+        self._debounce_id = None
+        self._pending_raw = ""
 
         self._build_ui()
         self._load_autosave()
@@ -199,6 +201,7 @@ class AudioStudioApp(tk.Tk):
                                     font=("Segoe UI", 10, "bold"), pady=10,
                                     cursor="hand2", command=self._export_all_chapters)
         self.btn_all_ch.grid(row=3, column=0, sticky="ew", padx=12, pady=(4, 12))
+
     def _bind_shortcuts(self):
         def _on_ctrl_key(event):
             if not (event.state & 0x4):
@@ -311,6 +314,16 @@ class AudioStudioApp(tk.Tk):
             self.editor.delete("1.0", "end")
             self.editor.insert("1.0", raw)
         self.lbl_chars.configure(text=f"{len(raw):,} / 1 000 000".replace(",", " "))
+        # Тяжёлые главы+автосейв — только после паузы в наборе, а не на каждую клавишу.
+        self._pending_raw = raw
+        if self._debounce_id is not None:
+            try: self.after_cancel(self._debounce_id)
+            except Exception: pass
+        self._debounce_id = self.after(350, self._flush_text)
+
+    def _flush_text(self):
+        self._debounce_id = None
+        raw = self._pending_raw
         self._rebuild_chapters(raw)
         try:
             with open(AUTOSAVE_PATH, "w", encoding="utf-8") as f:
@@ -341,6 +354,7 @@ class AudioStudioApp(tk.Tk):
                             font=("Segoe UI", 9, "bold"), width=3, cursor="hand2",
                             command=lambda i=idx: self._export_single_chapter(i))
             btn.grid(row=0, column=1, padx=4, pady=3)
+
     def _jump_to_pos(self, char_offset: int):
         idx = f"1.0 + {char_offset} chars"
         self.editor.see(idx)
@@ -403,7 +417,7 @@ class AudioStudioApp(tk.Tk):
 
     def _request_stop(self):
         self.stop_event.set()
-        self.lbl_status.configure(text="Остановка после текущего фрагмента...")
+        self.lbl_status.configure(text="Остановка после текущих фрагментов...")
 
     def _update_prog(self, pct: float, eta: float, label: str):
         def _ui():
@@ -455,7 +469,7 @@ class AudioStudioApp(tk.Tk):
             return
         ch = self.chapters[idx]
         ext = self.fmt_var.get()
-        safe_title = re.sub(r'[\\/*?:"<>|]', "_", ch["title"])[:40]
+        safe_title = re.sub(r'[/*?:"<>|]', "_", ch["title"])[:40]
         out_path = filedialog.asksaveasfilename(
             title=f"Сохранить главу: {ch['title']}",
             defaultextension=f".{ext}",
@@ -503,7 +517,7 @@ class AudioStudioApp(tk.Tk):
             for idx, ch in enumerate(self.chapters):
                 if self.stop_event.is_set():
                     break
-                safe_title = re.sub(r'[\\/*?:"<>|]', "_", ch["title"])[:40]
+                safe_title = re.sub(r'[/*?:"<>|]', "_", ch["title"])[:40]
                 out_path = os.path.join(folder, f"{idx + 1:02d}_{safe_title}.{ext}")
                 ok = synth_to_file(
                     ch["text"], self.selected_voice.get(), self.speed_var.get(), out_path,
@@ -523,6 +537,10 @@ class AudioStudioApp(tk.Tk):
 
     def _on_close(self):
         self.stop_event.set()
+        if self._debounce_id is not None:
+            try: self.after_cancel(self._debounce_id)
+            except Exception: pass
+            self._flush_text()
         self.player.stop()
         self.destroy()
 
