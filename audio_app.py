@@ -48,6 +48,7 @@ class AudioStudioApp(tk.Tk):
         self.player = AudioPlayer()
         self._debounce_id = None
         self._pending_raw = ""
+        self._insert_queue = ""
 
         self._build_ui()
         self._load_autosave()
@@ -289,7 +290,7 @@ class AudioStudioApp(tk.Tk):
         if not txt:
             messagebox.showinfo("АУДИО СТУДИЯ", "Введите или выделите текст для прослушивания.")
             return
-        self.lbl_status.configure(text="Готовлю предпрослушку фрагмента (1–2 сек)...")
+        self.lbl_status.configure(text="Готовлю предпрослушку фрагмента...")
         self.progress["value"] = 25
 
         def _ready():
@@ -314,7 +315,6 @@ class AudioStudioApp(tk.Tk):
             self.editor.delete("1.0", "end")
             self.editor.insert("1.0", raw)
         self.lbl_chars.configure(text=f"{len(raw):,} / 1 000 000".replace(",", " "))
-        # Тяжёлые главы+автосейв — только после паузы в наборе, а не на каждую клавишу.
         self._pending_raw = raw
         if self._debounce_id is not None:
             try: self.after_cancel(self._debounce_id)
@@ -361,10 +361,26 @@ class AudioStudioApp(tk.Tk):
         self.editor.mark_set("insert", idx)
         self.editor.focus_set()
 
+    def _insert_big(self, txt: str):
+        self._insert_queue = txt
+        self.editor.delete("1.0", "end")
+        self._insert_step()
+
+    def _insert_step(self):
+        chunk = self._insert_queue[:60000]
+        self._insert_queue = self._insert_queue[60000:]
+        if chunk:
+            self.editor.insert("end", chunk)
+        if self._insert_queue:
+            self.after(1, self._insert_step)
+        else:
+            self.editor.mark_set("insert", "1.0")
+            self.editor.see("1.0")
+
     def _open_file_dialog(self):
         path = filedialog.askopenfilename(
             title="Выберите документ",
-            filetypes=[("Все документы", "*.txt *.docx *.pdf *.fb2 *.epub *.rtf *.md"), ("Все файлы", "*.*")],
+            filetypes=[("Все документы", "*.*")],
         )
         if path:
             self._load_file(path)
@@ -375,13 +391,25 @@ class AudioStudioApp(tk.Tk):
             self._load_file(p)
 
     def _load_file(self, path: str):
-        try:
-            txt = load_document_text(path)
-            self.editor.delete("1.0", "end")
-            self.editor.insert("1.0", txt)
-            self.lbl_status.configure(text=f"Загружен файл: {os.path.basename(path)}")
-        except Exception as exc:
-            messagebox.showerror("Ошибка чтения", f"Не удалось открыть файл:\n{exc}")
+        self.lbl_status.configure(text=f"Читаю файл: {os.path.basename(path)} …")
+
+        def _work():
+            try:
+                txt = load_document_text(path)
+            except Exception as exc:
+                self.after(0, lambda: messagebox.showerror("Ошибка чтения", f"Не удалось открыть файл:\n{exc}"))
+                self.after(0, lambda: self.lbl_status.configure(text="Ошибка чтения файла."))
+                return
+            if not txt.strip():
+                self.after(0, lambda: messagebox.showinfo("АУДИО СТУДИЯ", "В файле не найден текст."))
+                self.after(0, lambda: self.lbl_status.configure(text="Текст не найден."))
+                return
+            self.after(0, lambda: (
+                self._insert_big(txt),
+                self.lbl_status.configure(text=f"Загружен файл: {os.path.basename(path)}"),
+            ))
+
+        threading.Thread(target=_work, daemon=True).start()
 
     def _paste_text(self):
         try:
@@ -404,7 +432,7 @@ class AudioStudioApp(tk.Tk):
                 with open(AUTOSAVE_PATH, "r", encoding="utf-8") as f:
                     saved = f.read()
                 if saved.strip():
-                    self.editor.insert("1.0", saved)
+                    self._insert_big(saved)
             except Exception:
                 pass
 
@@ -452,6 +480,12 @@ class AudioStudioApp(tk.Tk):
                 stop_flag=self.stop_event,
                 progress_cb=lambda p, eta, step_txt="Озвучка": self._update_prog(p, eta, step_txt),
             )
+            if not ok and not self.stop_event.is_set():
+                ok = synth_to_file(
+                    txt, self.selected_voice.get(), self.speed_var.get(), out_path,
+                    stop_flag=self.stop_event,
+                    progress_cb=lambda p, eta, step_txt="Озвучка": self._update_prog(p, eta, "Повтор: " + step_txt),
+                )
             def _done():
                 self._set_busy(False)
                 self.progress["value"] = 100 if ok else 0
@@ -459,7 +493,7 @@ class AudioStudioApp(tk.Tk):
                     self.lbl_status.configure(text=f"Готово! Сохранено: {os.path.basename(out_path)}")
                     messagebox.showinfo("Готово", f"Аудиофайл успешно сохранён:\n{out_path}")
                 else:
-                    self.lbl_status.configure(text="Озвучка остановлена.")
+                    self.lbl_status.configure(text="Озвучка остановлена или не удалась.")
             self.after(0, _done)
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -489,11 +523,19 @@ class AudioStudioApp(tk.Tk):
                 stop_flag=self.stop_event,
                 progress_cb=lambda p, eta, step_txt="": self._update_prog(p, eta, f"Глава: {ch['title']}"),
             )
+            if not ok and not self.stop_event.is_set():
+                ok = synth_to_file(
+                    ch["text"], self.selected_voice.get(), self.speed_var.get(), out_path,
+                    stop_flag=self.stop_event,
+                    progress_cb=lambda p, eta, step_txt="": self._update_prog(p, eta, f"Повтор главы: {ch['title']}"),
+                )
             def _done():
                 self._set_busy(False)
                 self.progress["value"] = 100 if ok else 0
                 if ok:
                     self.lbl_status.configure(text=f"Сохранено: {os.path.basename(out_path)}")
+                else:
+                    self.lbl_status.configure(text=f"Глава «{ch['title']}» не удалась.")
             self.after(0, _done)
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -514,6 +556,7 @@ class AudioStudioApp(tk.Tk):
         def _worker():
             total = len(self.chapters)
             saved_cnt = 0
+            failed = []
             for idx, ch in enumerate(self.chapters):
                 if self.stop_event.is_set():
                     break
@@ -524,13 +567,24 @@ class AudioStudioApp(tk.Tk):
                     stop_flag=self.stop_event,
                     progress_cb=lambda p, eta, step_txt="", i=idx, t=ch["title"]: self._update_prog((i + p) / total, eta, f"Глава {i + 1}/{total}: {t}"),
                 )
+                if not ok and not self.stop_event.is_set():
+                    ok = synth_to_file(
+                        ch["text"], self.selected_voice.get(), self.speed_var.get(), out_path,
+                        stop_flag=self.stop_event,
+                        progress_cb=lambda p, eta, step_txt="", i=idx, t=ch["title"]: self._update_prog((i + p) / total, eta, f"Повтор {i + 1}/{total}: {t}"),
+                    )
                 if ok:
                     saved_cnt += 1
+                else:
+                    failed.append(idx + 1)
             def _done():
                 self._set_busy(False)
                 self.progress["value"] = 100 if saved_cnt > 0 else 0
+                msg = f"Сохранено глав: {saved_cnt} из {total}\nПапка: {folder}"
+                if failed:
+                    msg += "\nНе удались: " + ", ".join(map(str, failed))
                 self.lbl_status.configure(text=f"Готово! Сохранено глав: {saved_cnt} из {total}")
-                messagebox.showinfo("Пакетная озвучка", f"Сохранено глав: {saved_cnt} из {total}\nПапка: {folder}")
+                messagebox.showinfo("Пакетная озвучка", msg)
             self.after(0, _done)
 
         threading.Thread(target=_worker, daemon=True).start()
