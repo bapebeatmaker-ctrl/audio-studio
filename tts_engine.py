@@ -1,8 +1,10 @@
 import os
 import re
 import time
+import shutil
 import asyncio
 import tempfile
+import threading
 import subprocess
 import edge_tts
 import pygame
@@ -21,6 +23,25 @@ VOICES = [
 ]
 
 _DEMO_CACHE = {}
+_PREVIEW_CACHE = {}
+_PREVIEW_CACHE_LIMIT = 30
+_CONCURRENCY = 8
+
+_LOOP = None
+_LOOP_LOCK = threading.Lock()
+
+def _get_loop():
+    """Один постоянный event-loop в фоне: не создаём loop на каждый клик/рендер."""
+    global _LOOP
+    with _LOOP_LOCK:
+        if _LOOP is None or _LOOP.is_closed():
+            _LOOP = asyncio.new_event_loop()
+            threading.Thread(target=_LOOP.run_forever, daemon=True).start()
+        return _LOOP
+
+def _run_sync(coro, timeout=None):
+    fut = asyncio.run_coroutine_threadsafe(coro, _get_loop())
+    return fut.result(timeout)
 
 def get_voice_cfg(voice_id: str) -> dict:
     for v in VOICES:
@@ -84,9 +105,37 @@ async def _synth_piece_with_retry(text: str, voice_name: str, rate: str, pitch: 
                 return
         except Exception as exc:
             last_err = exc
-            await asyncio.sleep(0.4 * (attempt + 1))
+            await asyncio.sleep(0.25 * (attempt + 1))
     if last_err:
         raise last_err
+
+def _concat_mp3_fast(tmp_files: list[str], out_path: str):
+    """MP3-кусски от edge-tts имеют один кодек/битрейт — склеиваем байты напрямую, без ffmpeg."""
+    with open(out_path, "wb") as dst:
+        for tf in tmp_files:
+            with open(tf, "rb") as src:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+
+def _concat_wav_ffmpeg(tmp_files: list[str], out_path: str):
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    fd_list, list_path = tempfile.mkstemp(suffix=".txt")
+    os.close(fd_list)
+    try:
+        with open(list_path, "w", encoding="utf-8") as lf:
+            for tf in tmp_files:
+                safe_p = tf.replace("\\", "/").replace("'", "'\\''")
+                lf.write(f"file '{safe_p}'\n")
+        cmd = [ffmpeg, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
+               "-i", list_path, "-ar", "44100", "-ac", "1", "-c:a", "pcm_s16le", out_path]
+        subprocess.run(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
+            check=True,
+        )
+    finally:
+        try: os.remove(list_path)
+        except OSError: pass
+
 def synth_to_file(
     text: str,
     voice_id: str,
@@ -100,87 +149,110 @@ def synth_to_file(
     if not chunks:
         return False
 
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
+    total = len(chunks)
     tmp_files = []
+    for _ in chunks:
+        fd, tmp_mp3 = tempfile.mkstemp(suffix=".mp3")
+        os.close(fd)
+        tmp_files.append(tmp_mp3)
+
     start_t = time.time()
+    if progress_cb is not None:
+        progress_cb(0.02, total * 1.4 / _CONCURRENCY, f"Фрагмент 1 из {total}")
+
+    async def _run_all():
+        sem = asyncio.Semaphore(_CONCURRENCY)
+        done = 0
+        lock = asyncio.Lock()
+
+        async def worker(idx: int, ch: str):
+            nonlocal done
+            if stop_flag is not None and stop_flag.is_set():
+                return
+            rate_str, pitch_str = _emotion_prosody(ch, speed, vcfg)
+            async with sem:
+                if stop_flag is not None and stop_flag.is_set():
+                    return
+                await _synth_piece_with_retry(ch, vcfg["voice"], rate_str, pitch_str, tmp_files[idx])
+            async with lock:
+                done += 1
+                if progress_cb is not None:
+                    elapsed = max(0.2, time.time() - start_t)
+                    eta = (elapsed / done) * (total - done) / _CONCURRENCY
+                    progress_cb(done / total, eta, f"Фрагмент {done} из {total}")
+
+        await asyncio.gather(*(worker(i, c) for i, c in enumerate(chunks)))
 
     try:
-        total = len(chunks)
-        if progress_cb is not None:
-            progress_cb(0.02, total * 1.4, f"Фрагмент 1 из {total}")
-
-        for idx, ch in enumerate(chunks):
-            if stop_flag is not None and stop_flag.is_set():
-                return False
-            rate_str, pitch_str = _emotion_prosody(ch, speed, vcfg)
-            fd, tmp_mp3 = tempfile.mkstemp(suffix=".mp3")
-            os.close(fd)
-            tmp_files.append(tmp_mp3)
-            loop.run_until_complete(_synth_piece_with_retry(ch, vcfg["voice"], rate_str, pitch_str, tmp_mp3))
-
-            if progress_cb is not None:
-                done = idx + 1
-                elapsed = max(0.2, time.time() - start_t)
-                eta = (elapsed / done) * (total - done)
-                progress_cb(done / total, eta, f"Фрагмент {done} из {total}")
+        _run_sync(_run_all())
+        if stop_flag is not None and stop_flag.is_set():
+            return False
+        if any(not (os.path.exists(tf) and os.path.getsize(tf) > 128) for tf in tmp_files):
+            return False
 
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
         ext = os.path.splitext(out_path)[1].lower()
 
-        if ext == ".mp3" and len(tmp_files) == 1:
-            with open(tmp_files[0], "rb") as src, open(out_path, "wb") as dst:
-                dst.write(src.read())
-            return True
-
-        if imageio_ffmpeg is not None:
-            ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-            fd_list, list_path = tempfile.mkstemp(suffix=".txt")
-            os.close(fd_list)
-            try:
-                with open(list_path, "w", encoding="utf-8") as lf:
-                    for tf in tmp_files:
-                        safe_p = tf.replace("\\", "/").replace("'", "'\\''")
-                        lf.write(f"file '{safe_p}'\n")
-                cmd = [ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", list_path]
-                if ext == ".wav":
-                    cmd += ["-ar", "44100", "-ac", "1", out_path]
-                else:
-                    cmd += ["-c:a", "libmp3lame", "-q:a", "2", out_path]
-                subprocess.run(
-                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
-                    check=True,
-                )
-                return True
-            finally:
-                try: os.remove(list_path)
-                except OSError: pass
-
-        with open(out_path, "wb") as dst:
-            for tf in tmp_files:
-                with open(tf, "rb") as src:
-                    dst.write(src.read())
+        if ext == ".wav":
+            if imageio_ffmpeg is None:
+                return False
+            _concat_wav_ffmpeg(tmp_files, out_path)
+        else:
+            _concat_mp3_fast(tmp_files, out_path)
         return True
+    except Exception:
+        return False
     finally:
-        loop.close()
         for tf in tmp_files:
             try: os.remove(tf)
             except OSError: pass
 
+def _cache_put(cache: dict, key, path: str, limit: int | None = None):
+    cache[key] = path
+    if limit is not None:
+        while len(cache) > limit:
+            old_key = next(iter(cache))
+            old_path = cache.pop(old_key)
+            try:
+                if old_path != path and os.path.exists(old_path):
+                    os.remove(old_path)
+            except OSError:
+                pass
+
 def warm_voice_demos():
-    """Заранее кэширует приветствие всех 4 голосов при запуске программы."""
-    for v in VOICES:
-        vid = v["id"]
-        if vid in _DEMO_CACHE and os.path.exists(_DEMO_CACHE[vid]):
-            continue
-        try:
-            fd, path = tempfile.mkstemp(prefix=f"demo_{vid}_", suffix=".mp3")
+    """Параллельно кэширует приветствия всех 4 голосов во всех 3 скоростях + прогревает.mixer."""
+    async def _warm():
+        sem = asyncio.Semaphore(4)
+
+        async def one(v, sp):
+            key = (v["id"], round(sp, 2))
+            if key in _DEMO_CACHE and os.path.exists(_DEMO_CACHE[key]):
+                return
+            fd, path = tempfile.mkstemp(prefix=f"demo_{v['id']}_", suffix=".mp3")
             os.close(fd)
-            if synth_to_file("Привет! Я твой голос.", vid, 1.0, path):
-                _DEMO_CACHE[vid] = path
-        except Exception:
-            pass
+            rate = _format_rate(sp, v["rate_add"])
+            async with sem:
+                try:
+                    await _synth_piece_with_retry("Привет! Я твой голос.", v["voice"], rate, v["pitch"], path)
+                    if os.path.exists(path) and os.path.getsize(path) > 128:
+                        _DEMO_CACHE[key] = path
+                        return
+                except Exception:
+                    pass
+            try: os.remove(path)
+            except OSError: pass
+
+        await asyncio.gather(*(one(v, sp) for v in VOICES for sp in (0.85, 1.0, 1.15)))
+
+    try:
+        _run_sync(_warm(), timeout=90)
+    except Exception:
+        pass
+    try:
+        if not pygame.mixer.get_init():
+            pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=1024)
+    except Exception:
+        pass
 
 class AudioPlayer:
     def __init__(self):
@@ -189,7 +261,8 @@ class AudioPlayer:
 
     def _ensure_init(self):
         if not self._ready:
-            pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=1024)
+            if not pygame.mixer.get_init():
+                pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=1024)
             self._ready = True
 
     def stop(self):
@@ -206,26 +279,45 @@ class AudioPlayer:
 
     def play_demo_cached(self, voice_id: str, speed: float = 1.0):
         self.stop()
-        if abs(speed - 1.0) < 0.02 and voice_id in _DEMO_CACHE and os.path.exists(_DEMO_CACHE[voice_id]):
+        key = (voice_id, round(speed, 2))
+        if key in _DEMO_CACHE and os.path.exists(_DEMO_CACHE[key]):
             self._ensure_init()
-            pygame.mixer.music.load(_DEMO_CACHE[voice_id])
+            pygame.mixer.music.load(_DEMO_CACHE[key])
             pygame.mixer.music.play()
             return
         self.play_preview("Привет! Я твой голос.", voice_id, speed)
 
     def play_preview(self, text: str, voice_id: str, speed: float = 1.0, on_ready=None):
         self.stop()
+        key = (text, voice_id, round(speed, 2))
+        cached = _PREVIEW_CACHE.get(key)
+        if cached and os.path.exists(cached):
+            self._ensure_init()
+            pygame.mixer.music.load(cached)
+            pygame.mixer.music.play()
+            if on_ready is not None:
+                on_ready()
+            return
+
+        vcfg = get_voice_cfg(voice_id)
         fd, tmp_mp3 = tempfile.mkstemp(suffix=".mp3")
         os.close(fd)
-        ok = synth_to_file(text, voice_id, speed, tmp_mp3)
-        if not ok:
+        rate_str, pitch_str = _emotion_prosody(text, speed, vcfg)
+        try:
+            _run_sync(_synth_piece_with_retry(text, vcfg["voice"], rate_str, pitch_str, tmp_mp3), timeout=60)
+        except Exception:
             try: os.remove(tmp_mp3)
             except OSError: pass
             return
-        if abs(speed - 1.0) < 0.02 and text.strip() == "Привет! Я твой голос.":
-            _DEMO_CACHE[voice_id] = tmp_mp3
+        if not (os.path.exists(tmp_mp3) and os.path.getsize(tmp_mp3) > 128):
+            try: os.remove(tmp_mp3)
+            except OSError: pass
+            return
+
+        if text.strip() == "Привет! Я твой голос.":
+            _cache_put(_DEMO_CACHE, (voice_id, round(speed, 2)), tmp_mp3)
         else:
-            self._last_tmp = tmp_mp3
+            _cache_put(_PREVIEW_CACHE, key, tmp_mp3, _PREVIEW_CACHE_LIMIT)
         self._ensure_init()
         pygame.mixer.music.load(tmp_mp3)
         pygame.mixer.music.play()
