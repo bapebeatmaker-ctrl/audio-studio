@@ -10,7 +10,7 @@ import threading
 import subprocess
 import edge_tts
 import pygame
-from text_normalizer import clean_and_prepare_text
+from text_normalizer import clean_and_prepare_text, mask_sentence_dots, unmask_sentence_dots
 
 try:
     import imageio_ffmpeg
@@ -31,7 +31,6 @@ _PREVIEW_CACHE_LIMIT = 30
 _LOOP = None
 _LOOP_LOCK = threading.Lock()
 
-# Анти-троттлинг: глобальное состояние на весь процесс.
 _CONC_LEVEL = 4
 _COOLDOWN_UNTIL = 0.0
 _OK_STREAK = 0
@@ -41,6 +40,8 @@ _CHUNK_CACHE_DIR = os.path.join(
     os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
     "AUDIO_STUDIO", "chunk_cache")
 _CACHE_WRITES = 0
+
+_SENT_SPLIT = re.compile(r"(?<=[.!?…])\s+(?=[А-ЯЁA-Z«\"„(])")
 
 def _get_loop():
     global _LOOP
@@ -73,7 +74,8 @@ def _split_smart_chunks(text: str, max_len: int = 380) -> list[str]:
     clean = clean_and_prepare_text(text)
     if not clean:
         return []
-    sentences = re.split(r"(?<=[.!?…])\s+", clean)
+    masked = mask_sentence_dots(clean)
+    sentences = [unmask_sentence_dots(s) for s in _SENT_SPLIT.split(masked)]
     chunks, cur = [], ""
     for s in sentences:
         s = s.strip()
