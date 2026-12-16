@@ -1,4 +1,5 @@
 import re
+import html
 from num2words import num2words
 
 try:
@@ -55,6 +56,23 @@ ABBR_MAP = [
     (r"(\d+)\s*тыс\.", r"\1 тысяч"),
 ]
 
+SCRIPT_ABBRS = [
+    (r"\bЗК\.?", "за кадром "),
+    (r"\bПРОД\.?", "продолжение "),
+    (r"\bЗТМ\.?", "затемнение "),
+    (r"\bИНТ\.?", "интерьер "),
+    (r"\bНАТ\.?", "натура "),
+    (r"\bКР\.?", "крупный план "),
+    (r"\bПЛ\.?", "план "),
+    (r"\bСЦ\.?", "сцена "),
+    (r"\bГОЛ\.?", "голос "),
+    (r"\bРЕЖ\.?", "режиссёр "),
+    (r"\bОП\.?", "оператор "),
+    (r"\bХРОН\.?", "хроника "),
+    (r"\bТИТРЫ?\b", "титр "),
+    (r"\bКАДР\b", "кадр "),
+]
+
 BRANDS_MAP = {
     "youtube": "Ютуб", "iphone": "Айфон", "ipad": "Айпад", "apple": "Эппл",
     "google": "Гугл", "windows": "Виндовс", "wi-fi": "Вай-Фай", "wifi": "Вай-Фай",
@@ -62,6 +80,14 @@ BRANDS_MAP = {
     "tiktok": "Тик-Ток", "instagram": "Инстаграм", "adobe": "Адобе",
     "photoshop": "Фотошоп", "python": "Пайтон", "github": "Гитхаб",
     "pdf": "пэ-дэ-эф", "mp3": "эм-пэ-три", "wav": "вав", "usb": "ю-эс-би",
+    "spider": "Спайдер", "spiderman": "Спайдермен", "batman": "Бэтмен",
+    "superman": "Супермен", "joker": "Джокер", "oscar": "Оскар",
+    "academy": "Академи", "netflix": "Нетфликс", "marvel": "Марвел",
+    "disney": "Дисней", "hollywood": "Голливуд", "avengers": "Эвенджерс",
+    "harry": "Гарри", "potter": "Поттер", "wars": "Уорс", "star": "Стар",
+    "trek": "Трек", "matrix": "Матрикс", "terminator": "Терминатор",
+    "rambo": "Рэмбо", "rocky": "Рокки", "alien": "Эйлиен", "predator": "Хищник",
+    "friends": "Френдс", "seinfeld": "Сайнфелд", "simpsons": "Симпсоны",
 }
 
 LETTER_ABBRS = {
@@ -79,6 +105,33 @@ ORPHOEPY_MAP = {
 
 ROMAN_VALS = {'I': 1, 'V': 5, 'X': 10, 'L': 50, 'C': 100, 'D': 500, 'M': 1000}
 
+_COMBINING = "[̣̤̱̀́̂̃̄̆̇̉̊̋̌]"
+_SUPERSCRIPTS = "[⁰¹²³⁴⁵⁶⁷⁸⁹]"
+
+_ABBREV_WORDS = (
+    "т|г|гг|ул|пр|пер|проф|акад|ген|см|рис|табл|стр|руб|коп|млн|млрд|тыс|экз|"
+    "обл|д|с|п|им|св|блж|мин|макс|ок|др|гр|тов|акад|доц|инж|ред|сост|перев|"
+    "mr|mrs|ms|dr|prof|jr|sr|st|no|vol|pp|ed|trans|etc|vs|approx|dept|est"
+)
+_INITIALS_RE = re.compile(r"\b([А-ЯЁA-Z])\.(?=\s*(?:[А-ЯЁA-Z]\.|[А-ЯЁ][а-яё]+))")
+_ABBREV_DOT_RE = re.compile(rf"\b({_ABBREV_WORDS})\.", re.IGNORECASE)
+_SENT_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+(?=[А-ЯЁA-Z«\"„(])")
+
+
+def mask_sentence_dots(t: str) -> str:
+    t = _INITIALS_RE.sub(lambda m: m.group(1) + "\x00", t)
+    t = _ABBREV_DOT_RE.sub(lambda m: m.group(1) + "\x00", t)
+    return t
+
+
+def unmask_sentence_dots(t: str) -> str:
+    return t.replace("\x00", ".")
+
+
+def split_sentences(t: str) -> list[str]:
+    return [s for s in _SENT_SPLIT_RE.split(mask_sentence_dots(t)) if s.strip()]
+
+
 def _roman_to_int(s):
     res, prev = 0, 0
     for ch in reversed(s.upper()):
@@ -86,6 +139,8 @@ def _roman_to_int(s):
         res += -v if v < prev else v
         prev = v
     return res
+
+
 def _num_to_ru(val, ordinal=False, gender="m"):
     try:
         if ordinal:
@@ -100,31 +155,87 @@ def _num_to_ru(val, ordinal=False, gender="m"):
     except Exception:
         return str(val)
 
+
+_TRANSLIT_DIGRAPHS = [
+    ("tch", "ч"), ("sch", "щ"), ("sh", "ш"), ("ch", "ч"), ("th", "т"),
+    ("ph", "ф"), ("wh", "в"), ("ck", "к"), ("ng", "нг"), ("qu", "кв"),
+    ("wr", "р"), ("kn", "н"), ("ps", "пс"), ("gh", "г"), ("dge", "дж"),
+    ("tion", "шен"), ("sion", "жен"), ("igh", "ай"), ("ee", "и"), ("ea", "и"),
+    ("oo", "у"), ("ou", "ау"), ("ow", "оу"), ("ay", "ей"), ("ey", "ей"),
+    ("ai", "ей"), ("au", "о"), ("aw", "о"), ("oi", "ой"), ("oy", "ой"),
+    ("ue", "ю"), ("ui", "уи"), ("ie", "и"), ("ei", "ей"), ("eu", "ю"),
+]
+_TRANSLIT_LETTERS = {
+    "a": "а", "b": "б", "c": "к", "d": "д", "e": "е", "f": "ф", "g": "г",
+    "h": "х", "i": "и", "j": "дж", "k": "к", "l": "л", "m": "м", "n": "н",
+    "o": "о", "p": "п", "q": "к", "r": "р", "s": "с", "t": "т", "u": "у",
+    "v": "в", "w": "в", "x": "кс", "y": "й", "z": "з",
+}
+
+
+def _translit_word(w: str) -> str:
+    low = w.lower().strip("-'")
+    if not low:
+        return w
+    if low in BRANDS_MAP:
+        rep = BRANDS_MAP[low]
+        return rep.capitalize() if w[0].isupper() else rep
+    core = low
+    magic = False
+    if len(core) > 2 and core.endswith("e") and core[-2] not in "aeiouy":
+        magic = True
+        core = core[:-1]
+    for a, b in _TRANSLIT_DIGRAPHS:
+        core = core.replace(a, b)
+    out = []
+    for i, ch in enumerate(core):
+        if ch in _TRANSLIT_LETTERS:
+            v = _TRANSLIT_LETTERS[ch]
+            if ch == "c" and i + 1 < len(core) and core[i + 1] in "eiy":
+                v = "с"
+            if ch == "i" and i + 1 < len(core) and core[i + 1:i + 3] in ("nd", "ld"):
+                v = "ай"
+            if magic and i == len(core) - 1 and ch in "aeiou":
+                v = {"a": "ей", "e": "и", "i": "ай", "o": "оу", "u": "ю"}[ch]
+            out.append(v)
+        elif ch == "-":
+            out.append("-")
+        elif ch == "'":
+            continue
+        else:
+            out.append(ch)
+    res = "".join(out)
+    return res.capitalize() if w[0].isupper() else res
+
+
 def clean_and_prepare_text(raw_text: str) -> str:
     if not raw_text:
         return ""
-    t = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    t = html.unescape(raw_text)
+    t = re.sub(_COMBINING, "", t)
+    t = re.sub(_SUPERSCRIPTS, "", t)
+    t = t.replace("\r\n", "\n").replace("\r", "\n")
+    t = t.replace("­", "")
 
-    # 6. Очистка мусора PDF/Word: мягкие переносы, сноски, разрывы внутри абзацев
     t = re.sub(r"([а-яёА-ЯЁ])-\s*\n\s*([а-яёА-ЯЁ])", r"\1\2", t)
     t = re.sub(r"\[\d+\]", "", t)
+    t = re.sub(r"(?<=[а-яёa-z])\d{1,3}(?!\d)", "", t)
     t = re.sub(r"(?<![.!?:;…—\n])\n(?=[а-яёa-z0-9«\"(])", " ", t)
     t = re.sub(r"[ \t]+", " ", t)
 
-    # 13. Инициалы: убираем разрыв интонации на точках в А. С. Пушкин
     t = re.sub(r"\b([А-ЯЁ])\.\s*([А-ЯЁ])\.\s*([А-ЯЁ][а-яё]+)", r"\1 \2 \3", t)
     t = re.sub(r"\b([А-ЯЁ])\.\s*([А-ЯЁ][а-яё]+)", r"\1 \2", t)
 
-    # 4 & 8. Сокращения и символы
     for pat, repl in ABBR_MAP:
         t = re.sub(pat, repl, t, flags=re.IGNORECASE)
+    for pat, repl in SCRIPT_ABBRS:
+        t = re.sub(pat, repl, t)
     t = re.sub(r"№\s*(\d+)", r"номер \1", t)
     t = re.sub(r"§\s*(\d+)", r"параграф \1", t)
     t = re.sub(r"([+-]?\d+)\s*°\s*[CС]\b", r"\1 градусов Цельсия", t)
     t = re.sub(r"(\d+)\s*%", r"\1 процентов", t)
     t = t.replace("±", " плюс-минус ").replace("&", " и ")
 
-    # 3. Римские цифры (XXI век, глава IV) и наращения (1-я, 2-го)
     def _repl_roman(m):
         num = _roman_to_int(m.group(1))
         return _num_to_ru(num, ordinal=True) if 1 <= num <= 50 else m.group(1)
@@ -137,18 +248,23 @@ def clean_and_prepare_text(raw_text: str) -> str:
         return _num_to_ru(num, ordinal=True, gender=g)
     t = re.sub(r"\b(\d+)-(й|я|е|го|му|м|х|ми|ая|ое|ый|ий|ой)\b", _repl_ord, t, flags=re.IGNORECASE)
 
-    # Дроби (1,5 -> одна целая пять десятых) и обычные числа
     def _repl_float(m):
         a, b = int(m.group(1)), int(m.group(2))
         return f"{_num_to_ru(a)} и {_num_to_ru(b)}"
-    t = re.sub(r"\b(\d+)[,.](\d+)\b", _repl_float, t)
+    t = re.sub(r"\b(\d+),(\d+)\b", _repl_float, t)
     t = re.sub(r"\b\d{1,9}\b", lambda m: _num_to_ru(int(m.group(0))), t)
 
-    # 5. Латиница / бренды
     for eng, ru in BRANDS_MAP.items():
         t = re.sub(rf"\b{re.escape(eng)}\b", ru, t, flags=re.IGNORECASE)
+    t = re.sub(r"\b[A-Za-z][A-Za-z'\-]{1,}\b", lambda m: _translit_word(m.group(0)), t)
 
-    # 12 & 15. Буквенные аббревиатуры и анти-КАПС + растяжки (Аааа -> А-а)
+    t = re.sub(r"(?<=[а-яёa-z])\s*/\s*(?=[а-яёa-z])", " или ", t, flags=re.IGNORECASE)
+    t = re.sub(r"\s*/\s*", ", ", t)
+    t = t.replace("\\", " ")
+
+    t = re.sub(r"^([А-ЯЁA-Z][А-ЯЁA-Z .\-]{1,24}):\s*", r"\1. ", t, flags=re.MULTILINE)
+    t = re.sub(r"^([А-ЯЁ][А-ЯЁ .\-]{1,24})[ \t]*\n(?=\S)", r"\1. \n", t, flags=re.MULTILINE)
+
     t = re.sub(r"([а-яёА-ЯЁ])\1{2,}", r"\1-\1", t)
     def _repl_caps(m):
         w = m.group(0)
@@ -157,7 +273,6 @@ def clean_and_prepare_text(raw_text: str) -> str:
         return w.lower()
     t = re.sub(r"\b[А-ЯЁ]{2,}\b", _repl_caps, t)
 
-    # 1. Авто-ёфикация
     if _EYO is not None:
         try: t = _EYO.restore(t)
         except Exception: pass
@@ -170,14 +285,12 @@ def clean_and_prepare_text(raw_text: str) -> str:
         return w
     t = re.sub(r"\b[а-яА-Я]+\b", _repl_yo, t)
 
-    # 11. Орфоэпия (чн -> шн, непроизносимые согласные)
     def _repl_orpho(m):
         w = m.group(0)
         rep = ORPHOEPY_MAP.get(w.lower(), w)
         return rep.capitalize() if w[0].isupper() else rep
     t = re.sub(r"\b[а-яёА-ЯЁ]+\b", _repl_orpho, t)
 
-    # 2 & 10. Контекстные омографы и предлоги-клитики
     t = re.sub(r"\b(дверн\w+|висяч\w+|кодов\w+)\s+замок\b", r"\1 замоок", t, flags=re.IGNORECASE)
     t = re.sub(r"\b(старинн\w+|средневеков\w+|каменн\w+|королевск\w+)\s+замок\b", r"\1 заамок", t, flags=re.IGNORECASE)
     t = re.sub(r"\b(сколько|дорого|дёшево|не)\s+стоит\b", r"\1 стооит", t, flags=re.IGNORECASE)
