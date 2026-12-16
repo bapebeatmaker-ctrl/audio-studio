@@ -56,17 +56,6 @@ try:
 except Exception:
     Presentation = None
 
-_TEXT_EXTS = {
-    ".txt", ".text", ".md", ".markdown", ".mdown", ".mkd", ".rst", ".log",
-    ".csv", ".tsv", ".tab", ".json", ".jsonl", ".ndjson", ".yaml", ".yml",
-    ".ini", ".cfg", ".conf", ".srt", ".vtt", ".ass", ".ssa", ".sub", ".lrc",
-    ".tex", ".latex", ".bib", ".org", ".opml", ".ics", ".vcf", ".nfo",
-    ".py", ".js", ".ts", ".html", ".htm", ".xhtml", ".mht", ".mhtml", ".xml",
-    ".fb2", ".epub", ".mobi", ".azw", ".azw3", ".prc", ".pdb", ".lit",
-    ".docx", ".doc", ".odt", ".ott", ".rtf", ".pdf", ".djvu", ".djv",
-    ".xlsx", ".xls", ".xlsm", ".ods", ".pptx", ".ppt", ".odp", ".pages",
-    ".zip", ".fb2.zip", ".gz", ".bz2", ".xz", ".7z", ".rar",
-}
 
 def _decode_bytes(data: bytes) -> str:
     if not data:
@@ -93,12 +82,23 @@ def _decode_bytes(data: bytes) -> str:
             continue
     return data.decode("utf-8", errors="ignore")
 
+
 def _read_bytes(path: str) -> bytes:
     with open(path, "rb") as f:
         return f.read()
 
+
 def _read_txt(path: str) -> str:
     return _decode_bytes(_read_bytes(path))
+
+
+def _has_lxml():
+    try:
+        import lxml  # noqa: F401
+        return True
+    except Exception:
+        return False
+
 
 def _html_to_text(html: str) -> str:
     if BeautifulSoup is not None:
@@ -120,12 +120,6 @@ def _html_to_text(html: str) -> str:
     clean = re.sub(r"\n{3,}", "\n\n", clean)
     return clean.strip()
 
-def _has_lxml():
-    try:
-        import lxml  # noqa: F401
-        return True
-    except Exception:
-        return False
 
 def _read_docx(src) -> str:
     if Document is None:
@@ -138,6 +132,7 @@ def _read_docx(src) -> str:
             if cells:
                 parts.append(" | ".join(cells))
     return "\n\n".join(parts)
+
 
 def _read_doc(path: str) -> str:
     data = _read_bytes(path)
@@ -162,6 +157,7 @@ def _read_doc(path: str) -> str:
             pass
     return _strings_fallback(data)
 
+
 def _read_pdf(path: str) -> str:
     pages = []
     if PdfReader is not None:
@@ -184,6 +180,7 @@ def _read_pdf(path: str) -> str:
         return _strings_fallback(_read_bytes(path))
     return "\n\n".join(pages)
 
+
 def _read_fb2_bytes(raw: bytes) -> str:
     try:
         root = ET.fromstring(raw.decode("utf-8", errors="ignore").encode("utf-8", errors="ignore"))
@@ -198,21 +195,21 @@ def _read_fb2_bytes(raw: bytes) -> str:
                 paras.append(txt)
     return "\n\n".join(paras)
 
+
 def _read_fb2(path: str) -> str:
     return _read_fb2_bytes(_read_bytes(path))
+
 
 def _read_epub(src) -> str:
     texts = []
     with zipfile.ZipFile(src, "r") as zf:
-        names = sorted(n for n in zf.namelist() if n.lower().endswith((".xhtml", ".html", ".htm", ".opf")))
+        names = sorted(n for n in zf.namelist() if n.lower().endswith((".xhtml", ".html", ".htm")))
         for name in names:
-            if name.lower().endswith(".opf"):
-                continue
-            html = zf.read(name).decode("utf-8", errors="ignore")
-            clean = _html_to_text(html)
+            clean = _html_to_text(zf.read(name).decode("utf-8", errors="ignore"))
             if clean:
                 texts.append(clean)
     return "\n\n".join(texts)
+
 
 def _read_mobi(path: str) -> str:
     if mobi is not None:
@@ -234,11 +231,13 @@ def _read_mobi(path: str) -> str:
             pass
     return _strings_fallback(_read_bytes(path))
 
+
 def _read_odt(src) -> str:
     if _odf_load is None:
         return _strings_fallback(_read_bytes(src) if isinstance(src, str) else src.read())
     doc = _odf_load(src)
     return _odf_teletype.extractText(doc.text)
+
 
 def _read_xlsx(src) -> str:
     if openpyxl is None:
@@ -254,6 +253,7 @@ def _read_xlsx(src) -> str:
     wb.close()
     return "\n".join(rows)
 
+
 def _read_xls(path: str) -> str:
     if xlrd is None:
         return _strings_fallback(_read_bytes(path))
@@ -266,6 +266,7 @@ def _read_xls(path: str) -> str:
             if cells:
                 rows.append(" | ".join(cells))
     return "\n".join(rows)
+
 
 def _read_pptx(src) -> str:
     if Presentation is None:
@@ -288,6 +289,7 @@ def _read_pptx(src) -> str:
             out.append(f"— Слайд {i} —\n" + "\n".join(parts))
     return "\n\n".join(out)
 
+
 def _read_rtf(path: str) -> str:
     raw = _read_txt(path)
     if rtf_to_text is not None:
@@ -297,8 +299,8 @@ def _read_rtf(path: str) -> str:
             pass
     return re.sub(r"\\[a-z]+-?\d* ?|[{}]", "", raw)
 
+
 def _strings_fallback(data: bytes) -> str:
-    """Последний рубеж: вытаскивает читаемый текст из любого бинарника."""
     best = ""
     for enc in ("utf-16-le", "cp1251", "utf-8"):
         try:
@@ -311,7 +313,9 @@ def _strings_fallback(data: bytes) -> str:
             best = cand
     return re.sub(r"\n{3,}", "\n\n", best).strip()
 
+
 def _read_zip(path: str) -> str:
+    import io
     with zipfile.ZipFile(path, "r") as zf:
         names = zf.namelist()
         low = [n.lower() for n in names]
@@ -321,16 +325,12 @@ def _read_zip(path: str) -> str:
         if "mimetype" in low or any(n.endswith(".opf") for n in low):
             return _read_epub(path)
         if "word/document.xml" in low:
-            import io
             return _read_docx(io.BytesIO(_read_bytes(path)))
         if "xl/workbook.xml" in low:
-            import io
             return _read_xlsx(io.BytesIO(_read_bytes(path)))
         if "ppt/presentation.xml" in low:
-            import io
             return _read_pptx(io.BytesIO(_read_bytes(path)))
         if "content.xml" in low:
-            import io
             return _read_odt(io.BytesIO(_read_bytes(path)))
         texts = []
         for n in names:
@@ -339,6 +339,7 @@ def _read_zip(path: str) -> str:
         if texts:
             return "\n\n".join(t for t in texts if t)
     return _strings_fallback(_read_bytes(path))
+
 
 def load_document_text(path: str) -> str:
     ext = os.path.splitext(path)[1].lower()
@@ -394,34 +395,109 @@ def load_document_text(path: str) -> str:
         except Exception:
             return ""
 
-CHAPTER_RE = re.compile(
-    r"^\s*(?:глава|часть|раздел|книга|том|акт|сцена|пролог|эпилог|введение|заключение|предисловие|послесловие|chapter|part)\b[^\n]{0,70}$"
-    r"|^\s*(?:[IVXLCDM]{1,7}|[0-9]{1,3})\s*(?:[.)]\s*[^\n]{1,60})?$",
+
+WORD_HEAD_RE = re.compile(
+    r"^\s*(?:глава|часть|раздел|книга|том|акт|сцена|пролог|эпилог|введение|заключение|"
+    r"предисловие|послесловие|chapter|part)\b[^\n]{0,70}$",
     re.IGNORECASE | re.MULTILINE,
 )
+NUM_HEAD_RE = re.compile(
+    r"^\s*(?:[IVXLCDM]{1,7}|[0-9]{1,3})\s*(?:[.)]\s*[^\n]{1,60})?$",
+    re.MULTILINE,
+)
+_ROMAN = {'I': 1, 'V': 5, 'X': 10, 'L': 50, 'C': 100, 'D': 500, 'M': 1000}
+
+
+def _head_number(line: str):
+    m = re.match(r"\s*([0-9]{1,3}|[IVXLCDM]{1,7})", line)
+    if not m:
+        return None
+    tok = m.group(1)
+    if tok.isdigit():
+        return int(tok)
+    val, prev = 0, 0
+    for ch in reversed(tok):
+        v = _ROMAN.get(ch, 0)
+        val += -v if v < prev else v
+        prev = v
+    return val or None
+
+
+def _filter_heads(src: str):
+    """Отсеивает списки и оглавления: главы = изолированные заголовки с большим телом."""
+    cands = []
+    for m in WORD_HEAD_RE.finditer(src):
+        cands.append((m.start(), m.end(), True, None))
+    for m in NUM_HEAD_RE.finditer(src):
+        cands.append((m.start(), m.end(), False, _head_number(m.group(0))))
+    cands.sort(key=lambda c: c[0])
+    bodies = []
+    for i, (s, e, is_word, num) in enumerate(cands):
+        nxt = cands[i + 1][0] if i + 1 < len(cands) else len(src)
+        bodies.append(nxt - e)
+
+    drop = set()
+    # Оглавление: серия словесных заголовков с крошечными телами.
+    run = []
+    for i, (s, e, is_word, num) in enumerate(cands):
+        if is_word and bodies[i] < 300:
+            run.append(i)
+        else:
+            if len(run) >= 4:
+                drop.update(run)
+            run = []
+    if len(run) >= 4:
+        drop.update(run)
+    # Нумерованный список: последовательные 1,2,3… с короткими телами.
+    run = []
+    for i, (s, e, is_word, num) in enumerate(cands):
+        if not is_word and num is not None and bodies[i] < 1500:
+            if run and num == cands[run[-1]][3] + 1:
+                run.append(i)
+            else:
+                if len(run) >= 3:
+                    drop.update(run)
+                run = [i]
+        else:
+            if len(run) >= 3:
+                drop.update(run)
+            run = []
+    if len(run) >= 3:
+        drop.update(run)
+
+    kept = []
+    for i, (s, e, is_word, num) in enumerate(cands):
+        if i in drop:
+            continue
+        if is_word:
+            if bodies[i] >= 250:
+                kept.append((s, e))
+        else:
+            isolated = s == 0 or src[max(0, s - 2):s] == "\n\n" or src[s - 1:s] == "\n" and src[max(0, s - 2):s - 1] == "\n"
+            if bodies[i] >= 900 and isolated:
+                kept.append((s, e))
+    return kept
+
 
 def split_into_chapters(text: str) -> list[dict]:
-    """Разбивает текст на главы. Возвращает список {'title': str, 'text': str, 'start': int}."""
     src = (text or "")[:MAX_CHARS]
     if not src.strip():
         return []
-
-    matches = list(CHAPTER_RE.finditer(src))
+    heads = _filter_heads(src)
     chapters = []
-
-    if len(matches) >= 2:
-        if matches[0].start() > 120:
-            intro = src[:matches[0].start()].strip()
+    if len(heads) >= 2:
+        if heads[0][0] > 120:
+            intro = src[:heads[0][0]].strip()
             if intro:
                 chapters.append({"title": "Начало", "text": intro, "start": 0})
-        for idx, m in enumerate(matches):
-            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(src)
-            chunk = src[m.start():end].strip()
-            title = re.sub(r"\s+", " ", m.group(0)).strip(" .:-")
+        for idx, (s, e) in enumerate(heads):
+            end = heads[idx + 1][0] if idx + 1 < len(heads) else len(src)
+            chunk = src[s:end].strip()
+            title = re.sub(r"\s+", " ", src[s:e]).strip(" .:-")
             if len(title) > 36:
                 title = title[:35].rstrip() + "…"
             if chunk:
-                chapters.append({"title": title or f"Глава {idx + 1}", "text": chunk, "start": m.start()})
+                chapters.append({"title": title or f"Глава {idx + 1}", "text": chunk, "start": s})
         if chapters:
             return chapters
 
@@ -449,5 +525,4 @@ def split_into_chapters(text: str) -> list[dict]:
                 idx += 1
             pos = end
         return chapters
-
     return []
